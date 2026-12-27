@@ -131,6 +131,7 @@ class OSSBackend(Mem0Backend):
     def __init__(self, oss_config: dict):
         import os
         from mem0 import Memory
+        from hermes_constants import get_hermes_home
         from ._oss_providers import EMBEDDER_PROVIDERS, KNOWN_DIMS, LLM_PROVIDERS
 
         def _provider_block(name: str, registry: dict) -> dict:
@@ -154,10 +155,11 @@ class OSSBackend(Mem0Backend):
             vs_config["embedding_model_dims"] = dims
             self._recreate_collection_if_dims_changed(vector_store.get("provider", "qdrant"), vs_config, dims)
         vector_store["config"] = vs_config
-        config = {"vector_store": vector_store, "llm": _provider_block("llm", LLM_PROVIDERS), "embedder": _provider_block("embedder", EMBEDDER_PROVIDERS), "version": "v1.1"}
+        config = {"vector_store": vector_store, "llm": _provider_block("llm", LLM_PROVIDERS), "embedder": _provider_block("embedder", EMBEDDER_PROVIDERS), "version": "v1.1",
+                  # mem0 replays recent raw messages from this DB into extraction; its default (~/.mem0) is shared by all profiles.
+                  "history_db_path": str(get_hermes_home() / "mem0_history.db")}
         if config["embedder"].get("provider") == "fastembed":
             # FastEmbed caches models in the system temp dir by default, which can be pruned.
-            from hermes_constants import get_hermes_home
             os.environ.setdefault("FASTEMBED_CACHE_PATH", str(get_hermes_home() / "mem0_fastembed"))
         llm_id = str(config["llm"].get("provider") or "").strip().lower()
         if llm_id in ("openai", "hermes"):

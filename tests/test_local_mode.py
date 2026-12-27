@@ -64,6 +64,27 @@ def test_oss_backend_end_to_end_add_infer_then_search(plugin, hermes_home, fake_
     assert (hermes_home / "mem0_qdrant").is_dir()
     assert any((hermes_home / "mem0_fastembed").iterdir())
 
+def test_profiles_do_not_share_chat_history(plugin, hermes_home, fake_llm):
+    """mem0 replays recent raw messages into extraction, so its history DB must be per profile."""
+    from mem0plugin._backend import shared_oss_backend
+    from mem0plugin._setup import build_oss_config, parse_flags
+
+    fake_llm["llm_reply"] = json.dumps({"memory": []})
+    backends = []
+    try:
+        for name, text in (("a", "SECRET-OF-PROFILE-A"), ("b", "hello from b")):
+            home = hermes_home / name
+            home.mkdir()
+            fake_llm["home"] = str(home)
+            backends.append(shared_oss_backend(build_oss_config(parse_flags(LOCAL_FLAGS))[0]))
+            backends[-1].add([{"role": "user", "content": text}], user_id="same-user", agent_id="hermes", infer=True)
+        assert "SECRET-OF-PROFILE-A" not in json.dumps(fake_llm["llm_calls"][-1]["messages"])
+        assert all((hermes_home / name / "mem0_history.db").is_file() for name in ("a", "b"))
+    finally:
+        for backend in backends:
+            backend.close()
+
+
 def test_sessions_in_one_process_share_the_local_store(plugin, hermes_home, fake_llm):
     """Local Qdrant allows one client per folder, and the gateway runs every session in one process."""
     from mem0plugin._backend import shared_oss_backend
