@@ -8,7 +8,11 @@ the task to "auto" (the main model). Set that block to send extraction to a chea
 
 from __future__ import annotations
 
+import os
 from typing import Dict, List, Optional, Union
+
+# Hermes' plugin loader runs this file before __init__.py, and mem0 reads this once at import.
+os.environ.setdefault("MEM0_TELEMETRY", "False")
 
 from mem0.configs.llms.base import BaseLlmConfig
 from mem0.llms.base import LLMBase

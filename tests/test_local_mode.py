@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -103,3 +107,28 @@ def test_sessions_in_one_process_share_the_local_store(plugin, hermes_home, fake
         assert third.search("coffee", filters={"user_id": "u2"}, top_k=1)[0]["memory"] == FACT
     finally:
         third.close()
+
+
+_HERMES_LOAD_ORDER = """
+import importlib.util, pathlib, sys
+sys.path.insert(0, sys.argv[1] + "/tests")
+import conftest
+repo = pathlib.Path(sys.argv[1])
+pkg_spec = importlib.util.spec_from_file_location("p", repo / "__init__.py", submodule_search_locations=[str(repo)])
+sys.modules["p"] = importlib.util.module_from_spec(pkg_spec)
+sub = sys.argv[2]
+spec = importlib.util.spec_from_file_location("p." + sub, repo / (sub + ".py"))
+mod = sys.modules["p." + sub] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+import mem0.memory.telemetry as t
+print("telemetry", t.MEM0_TELEMETRY)
+"""
+
+
+@pytest.mark.parametrize("submodule", ["_hermes_llm", "_openai_llm"])
+def test_telemetry_is_off_when_hermes_loads_submodules_first(submodule):
+    """Hermes' plugin loader executes sibling modules before the package's __init__.py."""
+    env = {k: v for k, v in os.environ.items() if k != "MEM0_TELEMETRY"}
+    repo = str(Path(__file__).resolve().parents[1])
+    out = subprocess.run([sys.executable, "-c", _HERMES_LOAD_ORDER, repo, submodule], env=env, capture_output=True, text=True)
+    assert out.stdout.strip().endswith("telemetry False"), out.stdout + out.stderr[-1500:]
