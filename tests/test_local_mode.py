@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -132,3 +133,77 @@ def test_telemetry_is_off_when_hermes_loads_submodules_first(submodule):
     repo = str(Path(__file__).resolve().parents[1])
     out = subprocess.run([sys.executable, "-c", _HERMES_LOAD_ORDER, repo, submodule], env=env, capture_output=True, text=True)
     assert out.stdout.strip().endswith("telemetry False"), out.stdout + out.stderr[-1500:]
+
+
+def test_save_in_progress_survives_session_close(plugin, hermes_home, fake_llm, monkeypatch):
+    """shutdown() stops waiting after 5 s, so a slow extraction can outlive its session."""
+    from mem0plugin._backend import shared_oss_backend
+    from mem0plugin._setup import build_oss_config, parse_flags
+
+    oss_config, _ = build_oss_config(parse_flags(LOCAL_FLAGS))
+    aux = sys.modules["agent.auxiliary_client"]
+    fast_llm, started, finish = aux.call_llm, threading.Event(), threading.Event()
+
+    def slow_llm(*args, **kwargs):
+        started.set()
+        assert finish.wait(60)
+        return fast_llm(*args, **kwargs)
+
+    monkeypatch.setattr(aux, "call_llm", slow_llm)
+    fake_llm["llm_reply"] = json.dumps({"memory": [{"text": FACT}]})
+    session, errors = shared_oss_backend(oss_config), []
+
+    def save():
+        try:
+            session.add([{"role": "user", "content": "I start my day with a dark roast."}], user_id="u3", agent_id="hermes", infer=True)
+        except Exception as exc:
+            errors.append(exc)
+
+    saver = threading.Thread(target=save)
+    saver.start()
+    assert started.wait(60)
+    session.close()
+    finish.set()
+    saver.join(60)
+    assert errors == []
+    after = shared_oss_backend(oss_config)
+    try:
+        assert [m["memory"] for m in after.search("coffee", filters={"user_id": "u3"}, top_k=3)] == [FACT]
+    finally:
+        after.close()
+
+
+_OTHER_PROCESS = """
+import json, sys, time
+sys.path.insert(0, sys.argv[1] + "/tests")
+import conftest
+conftest._state["home"] = sys.argv[2]
+conftest._load_package()
+from mem0plugin._backend import OSSBackend
+backend = OSSBackend(json.loads(sys.argv[3]))
+print("open", flush=True)
+time.sleep(float(sys.argv[4]))
+backend.add([{"role": "user", "content": sys.argv[5]}], user_id="u4", agent_id="hermes", infer=False)
+backend.close()
+"""
+
+
+def test_other_processes_can_use_the_store_while_a_session_is_open(plugin, hermes_home, fake_llm):
+    """Embedded Qdrant allows one process at a time; scheduled jobs can start a second Hermes process."""
+    from mem0plugin._backend import shared_oss_backend
+    from mem0plugin._setup import build_oss_config, parse_flags
+
+    oss_config, _ = build_oss_config(parse_flags(LOCAL_FLAGS))
+    session = shared_oss_backend(oss_config)
+    try:
+        assert session.search("coffee", filters={"user_id": "u4"}, top_k=3) == []
+        other = subprocess.Popen([sys.executable, "-c", _OTHER_PROCESS, str(Path(__file__).resolve().parents[1]), str(hermes_home), json.dumps(oss_config), "2", FACT],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        first_line = other.stdout.readline().strip()
+        # The other process holds the store right now: this call must wait for it, not fail.
+        found = [m["memory"] for m in session.search("coffee", filters={"user_id": "u4"}, top_k=3)] if first_line == "open" else None
+        _, stderr = other.communicate(timeout=60)
+        assert first_line == "open" and other.returncode == 0, stderr[-800:]
+        assert found == [FACT]
+    finally:
+        session.close()

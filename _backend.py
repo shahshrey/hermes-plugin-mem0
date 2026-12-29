@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json
+import os
 import threading
+import time
 from abc import ABC, abstractmethod
 from contextlib import closing, suppress
 from typing import Any
@@ -125,11 +126,15 @@ def _register_hermes_provider() -> None:
         LlmFactory.register_provider(_HERMES_PROVIDER, _HERMES_CLASS_PATH, BaseLlmConfig)
 
 
+def _default_history_db() -> str:
+    from hermes_constants import get_hermes_home
+    return str(get_hermes_home() / "mem0_history.db")
+
+
 class OSSBackend(Mem0Backend):
     """Wraps mem0.Memory for self-hosted (OSS) mode."""
 
     def __init__(self, oss_config: dict):
-        import os
         from mem0 import Memory
         from hermes_constants import get_hermes_home
         from ._oss_providers import EMBEDDER_PROVIDERS, KNOWN_DIMS, LLM_PROVIDERS
@@ -157,7 +162,7 @@ class OSSBackend(Mem0Backend):
         vector_store["config"] = vs_config
         config = {"vector_store": vector_store, "llm": _provider_block("llm", LLM_PROVIDERS), "embedder": _provider_block("embedder", EMBEDDER_PROVIDERS), "version": "v1.1",
                   # mem0 replays recent raw messages from this DB into extraction; its default (~/.mem0) is shared by all profiles.
-                  "history_db_path": str(get_hermes_home() / "mem0_history.db")}
+                  "history_db_path": oss_config.get("history_db_path") or _default_history_db()}
         if config["embedder"].get("provider") == "fastembed":
             # FastEmbed caches models in the system temp dir by default, which can be pruned.
             os.environ.setdefault("FASTEMBED_CACHE_PATH", str(get_hermes_home() / "mem0_fastembed"))
@@ -236,20 +241,38 @@ class OSSBackend(Mem0Backend):
                     obj.close()
 
 
-# Local Qdrant allows one client per storage folder, and the gateway runs every session in one
-# process. Sessions with the same OSS config therefore share one OSSBackend; calls are serialized
-# and the store closes when the last session closes.
-_SHARED_OSS: dict[str, list] = {}  # config key -> [OSSBackend, open handles, call lock]
-_SHARED_OSS_LOCK = threading.Lock()
+# Local Qdrant allows one client per storage folder, in one process. The gateway runs many sessions in
+# one process and scheduled jobs can start others, so no session keeps the store open: each call opens
+# it (about 0.3 s), waits its turn if it is in use, and closes it. A session that ends therefore
+# cannot close the store under a save that is still running.
+_STORE_LOCKS: dict[str, threading.Lock] = {}  # storage path -> call lock for this process
+_STORE_LOCKS_GUARD = threading.Lock()
+_STORE_WAIT_SECS, _STORE_POLL_SECS = 30.0, 0.2
 
 
-class _SharedOSSHandle(Mem0Backend):
-    def __init__(self, key: str, entry: list):
-        self._key, self._entry, self._closed = key, entry, False
+class _LocalStoreBackend(Mem0Backend):
+    def __init__(self, oss_config: dict, path: str):
+        self._config = oss_config
+        with _STORE_LOCKS_GUARD:
+            self._lock = _STORE_LOCKS.setdefault(path, threading.Lock())
+
+    def _open(self) -> OSSBackend:
+        deadline = time.monotonic() + _STORE_WAIT_SECS
+        while True:
+            try:
+                return OSSBackend(self._config)
+            except RuntimeError as exc:
+                if "already accessed by another instance" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+            time.sleep(_STORE_POLL_SECS)
 
     def _call(self, name: str, *args, **kwargs):
-        with self._entry[2]:
-            return getattr(self._entry[0], name)(*args, **kwargs)
+        with self._lock:
+            backend = self._open()
+            try:
+                return getattr(backend, name)(*args, **kwargs)
+            finally:
+                backend.close()
 
     def search(self, query: str, *, filters: dict, top_k: int = 10, rerank: bool = False) -> list[dict]:
         return self._call("search", query, filters=filters, top_k=top_k, rerank=rerank)
@@ -263,23 +286,13 @@ class _SharedOSSHandle(Mem0Backend):
     def _delete(self, memory_id: str) -> None:
         self._call("_delete", memory_id)
 
-    def close(self) -> None:
-        with _SHARED_OSS_LOCK:
-            if self._closed:
-                return
-            self._closed = True
-            self._entry[1] -= 1
-            if self._entry[1] == 0 and _SHARED_OSS.get(self._key) is self._entry:
-                del _SHARED_OSS[self._key]
-                self._entry[0].close()
-
 
 def shared_oss_backend(oss_config: dict) -> Mem0Backend:
-    """Process-wide OSSBackend for ``oss_config`` (see _SHARED_OSS)."""
-    key = json.dumps(oss_config, sort_keys=True, default=str)
-    with _SHARED_OSS_LOCK:
-        entry = _SHARED_OSS.get(key)
-        if entry is None:
-            entry = _SHARED_OSS[key] = [OSSBackend(oss_config), 0, threading.Lock()]
-        entry[1] += 1
-        return _SharedOSSHandle(key, entry)
+    """OSS backend for one session. A local Qdrant folder is shared; servers take concurrent clients."""
+    vector_store = oss_config.get("vector_store", {})
+    path = vector_store.get("config", {}).get("path")
+    if vector_store.get("provider") != "qdrant" or not path:
+        return OSSBackend(oss_config)
+    # Bind the profile's history DB now: later calls may run on threads without the profile context.
+    config = {**oss_config, "history_db_path": oss_config.get("history_db_path") or _default_history_db()}
+    return _LocalStoreBackend(config, os.path.abspath(os.path.expanduser(path)))
